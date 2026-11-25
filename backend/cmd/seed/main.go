@@ -12,6 +12,15 @@
 //	       để vài phút sau có thông báo nhắc thật, có lịch trùng giờ, có thông báo nhắc bù.
 //	-tz    múi giờ cho tài khoản Tuyết Nga và Người Mới, đặt đúng múi giờ của điện thoại dùng để quay.
 //	-lead  số phút từ lúc seed tới lần nhắc đầu tiên (mặc định 10), đủ thời gian bật server và đăng nhập.
+//
+// Nạp trước cho một buổi demo hẹn giờ (VD trên MongoDB Atlas cho server Render đang chạy):
+//
+//	go run ./cmd/seed -keep -at "2026-11-26 18:00" -lead 5
+//
+//	-at    giờ bắt đầu buổi demo theo giờ Việt Nam. "Hôm nay" của dữ liệu mẫu là ngày này, lần nhắc
+//	       đầu tiên rơi vào -at cộng -lead phút. Tự bật -demo.
+//	-keep  không xoá database, chỉ xoá rồi nạp lại phần dữ liệu mẫu (tài khoản mẫu, nhóm mẫu và
+//	       mọi thứ của chúng). Tài khoản người dùng thật được giữ nguyên.
 package main
 
 import (
@@ -24,6 +33,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"golang.org/x/crypto/bcrypt"
 	_ "time/tzdata"
 
@@ -111,8 +121,19 @@ var weekly = map[string]map[int][]slot{
 func main() {
 	demo := flag.Bool("demo", false, "thêm dữ liệu canh giờ để quay video demo")
 	demoTZ := flag.String("tz", "", "múi giờ IANA cho tài khoản Tuyết Nga và Người Mới (VD America/Vancouver)")
-	lead := flag.Int("lead", 10, "số phút từ lúc seed tới lần nhắc demo đầu tiên")
+	lead := flag.Int("lead", 10, "số phút từ lúc seed (hoặc từ -at) tới lần nhắc demo đầu tiên")
+	at := flag.String("at", "", `giờ bắt đầu buổi demo theo giờ Việt Nam, dạng "2026-11-26 18:00"`)
+	keep := flag.Bool("keep", false, "giữ dữ liệu người dùng thật, chỉ xoá và nạp lại dữ liệu mẫu")
 	flag.Parse()
+	var anchor time.Time // mốc "bây giờ" của kịch bản demo
+	if *at != "" {
+		t, err := time.ParseInLocation("2006-01-02 15:04", *at, utils.LoadLocation("Asia/Ho_Chi_Minh"))
+		if err != nil {
+			log.Fatalf(`-at phải có dạng "2026-11-26 18:00" (giờ Việt Nam): %v`, err)
+		}
+		anchor = t.UTC()
+		*demo = true
+	}
 	if *demoTZ != "" && !utils.IsValidTimezone(*demoTZ) {
 		log.Fatalf("múi giờ %q không hợp lệ", *demoTZ)
 	}
@@ -139,14 +160,18 @@ func main() {
 	defer client.Disconnect(context.Background())
 	ctx := context.Background()
 
-	for _, c := range []string{
-		models.CollUsers, models.CollUserSecurities, models.CollUserTokens, models.CollTimeblocks,
-		models.CollTemplates, models.CollTemplateBlocks, models.CollTribes, models.CollTribeAttendees,
-		models.CollTribeBlocks, models.CollTribeBlockAttendance, models.CollNotifications,
-		models.CollWorkerState, models.CollReminderLogs,
-	} {
-		if err := db.Collection(c).Drop(ctx); err != nil {
-			log.Fatal(err)
+	if *keep {
+		clearSeedData(ctx, db)
+	} else {
+		for _, c := range []string{
+			models.CollUsers, models.CollUserSecurities, models.CollUserTokens, models.CollTimeblocks,
+			models.CollTemplates, models.CollTemplateBlocks, models.CollTribes, models.CollTribeAttendees,
+			models.CollTribeBlocks, models.CollTribeBlockAttendance, models.CollNotifications,
+			models.CollWorkerState, models.CollReminderLogs,
+		} {
+			if err := db.Collection(c).Drop(ctx); err != nil {
+				log.Fatal(err)
+			}
 		}
 	}
 	if err := database.EnsureIndexes(db); err != nil {
@@ -154,6 +179,10 @@ func main() {
 	}
 	s := repository.NewStore(db)
 	now := time.Now().UTC()
+	hasAt := !anchor.IsZero()
+	if !hasAt {
+		anchor = now
+	}
 
 	// ---------------- users + user_securities ----------------
 	hash, _ := bcrypt.GenerateFromPassword([]byte(seedPassword), bcrypt.DefaultCost)
@@ -182,12 +211,16 @@ func main() {
 	tbCount := 0
 	for key, pattern := range weekly {
 		loc := utils.LoadLocation(tz[key])
-		today := time.Now().In(loc)
+		today := anchor.In(loc)
 		for d := -7; d <= 14; d++ {
 			day := time.Date(today.Year(), today.Month(), today.Day()+d, 0, 0, 0, 0, loc)
 			wd := int(day.Weekday())
 			if wd == 0 {
 				wd = 7
+			}
+			// Buổi demo hẹn giờ: để trống lịch thường của Nga hôm đó cho các lịch demo dễ nhìn
+			if hasAt && key == "nga" && d == 0 {
+				continue
 			}
 			for i, sl := range pattern[wd] {
 				date := day.Format(utils.DateLayout)
@@ -202,7 +235,7 @@ func main() {
 	}
 	// Một lịch có nhân bản sang ngày khác để xem cột repeating_dates
 	ngaLoc := utils.LoadLocation(tz["nga"])
-	ngaToday := utils.TodayIn(ngaLoc)
+	ngaToday := anchor.In(ngaLoc).Format(utils.DateLayout)
 	copies := []string{utils.AddDays(ngaToday, 3), utils.AddDays(ngaToday, 10)}
 	must(s.Timeblocks.InsertOne(ctx, models.Timeblock{
 		ID: id("timeblock", "nga-reading"), UserID: id("user", "nga"), Task: "Đọc sách 30 phút",
@@ -293,7 +326,7 @@ func main() {
 	// ---------------- tribe_blocks + tribe_block_attendance ----------------
 	// Giờ viết theo giờ Việt Nam cho dễ hình dung, lưu xuống thì đổi ra UTC
 	vnLoc := utils.LoadLocation("Asia/Ho_Chi_Minh")
-	vnToday := utils.TodayIn(vnLoc)
+	vnToday := anchor.In(vnLoc).Format(utils.DateLayout)
 	A, D, P := models.AttendanceAccepted, models.AttendanceDeclined, models.AttendancePending
 	addBlock := func(key, tribe, creator, task, desc string, dayOffset int, start, end, color string, att map[string]string) {
 		date := utils.AddDays(vnToday, dayOffset)
@@ -370,14 +403,17 @@ func main() {
 
 	// Mốc quét của bộ nhắc lịch: đặt bằng lúc seed để server bật lên không nhắc bù hàng loạt
 	// lịch mẫu của 24 giờ trước. Chế độ demo lùi 30 phút để có đúng một thông báo "nhắc bù".
-	cursor := now
-	if *demo {
-		cursor = now.Add(-30 * time.Minute)
+	// Với -keep thì server đang chạy giữ mốc quét riêng, không đụng vào.
+	if !*keep {
+		cursor := now
+		if *demo && !hasAt {
+			cursor = now.Add(-30 * time.Minute)
+		}
+		must(db.Collection(models.CollWorkerState).InsertOne(ctx, bson.M{"_id": "reminder", "last": cursor}))
 	}
-	must(db.Collection(models.CollWorkerState).InsertOne(ctx, bson.M{"_id": "reminder", "last": cursor}))
 
 	if *demo {
-		seedDemo(ctx, s, tz, now, *lead)
+		seedDemo(ctx, s, tz, now, anchor, hasAt, *lead)
 	}
 
 	fmt.Println("Đã seed xong database", cfg.DBName)
@@ -414,10 +450,16 @@ func main() {
 //  3. Một lịch cá nhân đã bắt đầu 10 phút trước mà server "đang tắt" lúc tới giờ nhắc:
 //     bật server lên sẽ có thông báo nhắc bù trong danh sách (không đẩy FCM).
 //  4. Lịch tối nay để thử tạo lịch trùng giờ (bị chặn) và một hoạt động nhóm đang chờ Nga trả lời.
-func seedDemo(ctx context.Context, s *repository.Store, tz map[string]string, now time.Time, lead int) {
+//
+// Có -at thì mọi mốc tính từ anchor (giờ bắt đầu buổi demo) và bỏ lịch nhắc bù ở (3),
+// vì server trên Render chạy liên tục nên lịch đó sẽ được nhắc bình thường.
+func seedDemo(ctx context.Context, s *repository.Store, tz map[string]string, now, anchor time.Time, hasAt bool, lead int) {
 	loc := utils.LoadLocation(tz["nga"])
 	nga := id("user", "nga")
-	base := now.Truncate(time.Minute).Add(time.Minute)
+	base := anchor.Truncate(time.Minute)
+	if !hasAt {
+		base = base.Add(time.Minute)
+	}
 	personalAt := base.Add(time.Duration(lead) * time.Minute) // mốc đẩy nhắc cá nhân
 	groupAt := personalAt.Add(3 * time.Minute)                // mốc đẩy nhắc nhóm
 
@@ -433,11 +475,13 @@ func seedDemo(ctx context.Context, s *repository.Store, tz map[string]string, no
 	// (1) bắt đầu sau 15 phút kể từ mốc nhắc
 	addPersonal("rehearse", "Tập thuyết trình đồ án", "Demo: thông báo nhắc trước 15 phút", personalAt.Add(15*time.Minute), 45, 15, "#FF7F50")
 	// (3) đã bắt đầu 10 phút trước, mốc nhắc rơi vào lúc server còn tắt
-	addPersonal("missed", "Gọi điện cho mẹ", "Demo: nhắc bù khi server tắt lúc tới giờ nhắc", now.Add(-10*time.Minute), 30, 15, "#9B5DE5")
+	if !hasAt {
+		addPersonal("missed", "Gọi điện cho mẹ", "Demo: nhắc bù khi server tắt lúc tới giờ nhắc", now.Add(-10*time.Minute), 30, 15, "#9B5DE5")
+	}
 	// (4) tối nay 19:00-20:30 (giờ của Nga) để thử tạo lịch trùng giờ
-	today := utils.TodayIn(loc)
+	today := anchor.In(loc).Format(utils.DateLayout)
 	evening := utils.At(today, "19:00:00", loc)
-	if evening.Before(now) {
+	if evening.Before(anchor) {
 		evening = utils.At(utils.AddDays(today, 1), "19:00:00", loc)
 	}
 	addPersonal("english", "Học tiếng Anh", "Demo: thử thêm lịch 19:30 sẽ báo trùng giờ", evening, 90, 15, "#00B894")
@@ -471,11 +515,107 @@ func seedDemo(ctx context.Context, s *repository.Store, tz map[string]string, no
 	fmt.Printf("  %s  thông báo đẩy \"Sắp tới giờ: Tập thuyết trình đồ án\" (cá nhân, nhắc trước 15 phút)\n", f(personalAt))
 	fmt.Printf("  %s  thông báo đẩy \"Sắp tới giờ: Chạy thử demo với nhóm\" (nhóm Đồ án NIC, nhắc trước 10 phút)\n", f(groupAt))
 	fmt.Printf("  %s  hai lịch trên trùng giờ, xem lịch hiển thị cạnh nhau\n", f(groupAt.Add(10*time.Minute)))
-	fmt.Printf("  ngay khi bật server  thông báo nhắc bù \"Gọi điện cho mẹ\" (đã bắt đầu lúc %s, không đẩy)\n", f(now.Add(-10*time.Minute)))
+	if !hasAt {
+		fmt.Printf("  ngay khi bật server  thông báo nhắc bù \"Gọi điện cho mẹ\" (đã bắt đầu lúc %s, không đẩy)\n", f(now.Add(-10*time.Minute)))
+	}
 	fmt.Printf("  %s  lịch \"Học tiếng Anh\" để thử tạo lịch trùng giờ\n", f(evening))
 	fmt.Printf("  %s  \"Chốt nội dung video quảng cáo\" (Team Marketing) đang chờ Nga trả lời\n\n", f(tomorrow))
-	fmt.Println("  Lưu ý: bật server trong vòng", lead, "phút và đăng nhập Nga trên điện thoại trước mốc nhắc đầu tiên.")
+	if hasAt {
+		fmt.Println("  Lưu ý: đăng nhập Nga trên điện thoại trước", f(personalAt), "và giữ server thức (ping /health).")
+	} else {
+		fmt.Println("  Lưu ý: bật server trong vòng", lead, "phút và đăng nhập Nga trên điện thoại trước mốc nhắc đầu tiên.")
+	}
 	fmt.Println()
+}
+
+// seedTribes là các nhóm mẫu, dùng khi -keep để biết cần xoá nhóm nào.
+var seedTribes = []string{"nic", "badminton", "marketing", "gamedev", "full"}
+
+// clearSeedData (-keep) xoá đúng phần dữ liệu mẫu: tài khoản mẫu cùng lịch, lịch mẫu, phiên đăng nhập,
+// thông báo của họ, và các nhóm mẫu cùng hoạt động, điểm danh. Tài khoản thật không bị đụng tới.
+// Dừng trước khi xoá gì nếu một tài khoản thật đang dùng email hoặc tên hiển thị của tài khoản mẫu.
+func clearSeedData(ctx context.Context, db *mongo.Database) {
+	var uids, emails, nicks []string
+	for _, u := range users {
+		uids = append(uids, id("user", u.key))
+		emails = append(emails, u.email)
+		nicks = append(nicks, u.nick)
+	}
+	var clash []bson.M
+	cur, err := db.Collection(models.CollUsers).Find(ctx, bson.M{
+		"_id": bson.M{"$nin": uids},
+		"$or": bson.A{bson.M{"email": bson.M{"$in": emails}}, bson.M{"nick_name": bson.M{"$in": nicks}}},
+	})
+	if err == nil {
+		err = cur.All(ctx, &clash)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(clash) > 0 {
+		for _, u := range clash {
+			log.Printf("tài khoản thật trùng với tài khoản mẫu: %v / %v", u["email"], u["nick_name"])
+		}
+		log.Fatal("dừng lại, chưa xoá gì. Đổi email/tên của tài khoản trên rồi chạy lại.")
+	}
+
+	var tids []string
+	for _, t := range seedTribes {
+		tids = append(tids, id("tribe", t))
+	}
+	var blocks []struct {
+		ID string `bson:"_id"`
+	}
+	cur, err = db.Collection(models.CollTribeBlocks).Find(ctx, bson.M{"tribe_id": bson.M{"$in": tids}})
+	if err == nil {
+		err = cur.All(ctx, &blocks)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	bids := []string{}
+	for _, b := range blocks {
+		bids = append(bids, b.ID)
+	}
+	var tpls []struct {
+		ID string `bson:"_id"`
+	}
+	cur, err = db.Collection(models.CollTemplates).Find(ctx, bson.M{"user_id": bson.M{"$in": uids}})
+	if err == nil {
+		err = cur.All(ctx, &tpls)
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+	tplIDs := []string{}
+	for _, t := range tpls {
+		tplIDs = append(tplIDs, t.ID)
+	}
+
+	in := func(v []string) bson.M { return bson.M{"$in": v} }
+	del := []struct {
+		coll   string
+		filter bson.M
+	}{
+		{models.CollTribeBlockAttendance, bson.M{"$or": bson.A{bson.M{"tribe_block_id": in(bids)}, bson.M{"user_id": in(uids)}}}},
+		{models.CollTribeBlocks, bson.M{"tribe_id": in(tids)}},
+		{models.CollTribeAttendees, bson.M{"$or": bson.A{bson.M{"tribe_id": in(tids)}, bson.M{"user_id": in(uids)}}}},
+		{models.CollTribes, bson.M{"_id": in(tids)}},
+		{models.CollTemplateBlocks, bson.M{"template_id": in(tplIDs)}},
+		{models.CollTemplates, bson.M{"_id": in(tplIDs)}},
+		{models.CollTimeblocks, bson.M{"user_id": in(uids)}},
+		{models.CollNotifications, bson.M{"$or": bson.A{bson.M{"user_id": in(uids)}, bson.M{"_id": id("notification", "broadcast-1")}}}},
+		{models.CollUserTokens, bson.M{"user_id": in(uids)}},
+		{models.CollUserSecurities, bson.M{"_id": in(uids)}},
+		{models.CollUsers, bson.M{"_id": in(uids)}},
+	}
+	for _, d := range del {
+		res, err := db.Collection(d.coll).DeleteMany(ctx, d.filter)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("  xoá %d bản ghi mẫu cũ trong %s\n", res.DeletedCount, d.coll)
+	}
 }
 
 // must dừng chương trình ngay nếu có lỗi, cho code seed ngắn gọn.
